@@ -1,0 +1,61 @@
+pipeline {
+  agent any
+  environment {
+    DOCKERHUB_CREDENTIALS = 'dockerhub-creds'         // Jenkins credentials ID (username/password)
+    DOCKERHUB_USER = '<DOCKERHUB_USER>'               // replace in repo or use credentials
+    IMAGE = "${env.DOCKERHUB_USER}/nodejs-mongo:${env.BUILD_NUMBER}"
+    AWS_CREDENTIALS = 'aws-creds'                     // Jenkins IAM user with eks:DescribeCluster & access to ECR/DockerHub if needed
+    SONARQUBE = 'sonarqube'                           // SonarQube server name in Jenkins config
+    KUBECONFIG_CREDENTIALS = 'kubeconfig'             // Optional: raw kubeconfig secret
+  }
+  stages {
+    stage('Checkout') {
+      steps { checkout scm }
+    }
+    stage('SonarQube Analysis') {
+      steps {
+        withSonarQubeEnv("${SONARQUBE}") {
+          sh "sonar-scanner -Dsonar.projectKey=nodejs-mongo -Dsonar.sources=app -Dsonar.host.url=$SONAR_HOST_URL -Dsonar.login=$SONAR_AUTH_TOKEN"
+        }
+      }
+    }
+    stage('Build Docker Image') {
+      steps {
+        script {
+          docker.withRegistry('https://index.docker.io/v1/', "${DOCKERHUB_CREDENTIALS}") {
+            docker.build("${IMAGE}", "app/.").push()
+          }
+        }
+      }
+    }
+    stage('Trivy Scan') {
+      steps {
+        sh '''
+          # install trivy if not present (container agents may need different cmd)
+          if ! command -v trivy >/dev/null; then
+            wget -qO- https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+          fi
+          trivy image --exit-code 1 --severity HIGH,CRITICAL ${IMAGE} || true
+        '''
+      }
+    }
+    stage('Deploy to EKS') {
+      steps {
+        withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: "${AWS_CREDENTIALS}"]]) {
+          sh '''
+            # update kubeconfig for EKS cluster (replace CLUSTER_NAME and REGION or store as env)
+            aws eks update-kubeconfig --name <EKS_CLUSTER_NAME> --region <AWS_REGION>
+            # Replace image placeholder in k8s manifest and apply
+            kubectl set image deployment/nodejs nodejs=${IMAGE} --namespace default || true
+            kubectl apply -R -f k8s/
+          '''
+        }
+      }
+    }
+  }
+  post {
+    always {
+      sh 'kubectl get pods -o wide || true'
+    }
+  }
+}

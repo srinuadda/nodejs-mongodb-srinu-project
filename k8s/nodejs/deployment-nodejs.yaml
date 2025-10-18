@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nodejs
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: nodejs
+  template:
+    metadata:
+      labels:
+        app: nodejs
+    spec:
+      initContainers:
+        - name: wait-for-mongo
+          image: busybox
+          command: ['sh','-c','until nc -z mongodb-service 27017; do echo waiting; sleep 2; done']
+      containers:
+        - name: nodejs
+          image: <DOCKERHUB_USER>/nodejs-mongo:latest
+          ports:
+            - containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: app-config
+            - secretRef:
+                name: mongodb-secret
+          volumeMounts:
+            - name: log-volume
+              mountPath: /var/log/app
+        - name: sidecar-logger
+          image: busybox
+          command: ["sh","-c","tail -f /var/log/app/*.log"]
+          volumeMounts:
+            - name: log-volume
+              mountPath: /var/log/app
+      volumes:
+        - name: log-volume
+          emptyDir: {}
